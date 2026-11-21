@@ -68,4 +68,21 @@ static inline mode_t getmode(const void *set, mode_t omode) { (void)omode; retur
 #ifndef EFTYPE
 #define EFTYPE EINVAL
 #endif
+
+static inline size_t strlcpy(char *dst, const char *src, size_t dsize) {
+	size_t slen = strlen(src);
+	if (dsize > 0) {
+		size_t n = (slen >= dsize) ? dsize - 1 : slen;
+		memcpy(dst, src, n);
+		dst[n] = '\0';
+	}
+	return slen;
+}
+
+static inline size_t strlcat(char *dst, const char *src, size_t dsize) {
+	size_t dlen = strnlen(dst, dsize);
+	if (dlen >= dsize) return dsize + strlen(src);
+	return dlen + strlcpy(dst + dlen, src, dsize - dlen);
+}
+
 #endif
