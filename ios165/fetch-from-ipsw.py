@@ -64,19 +64,39 @@ def download(data, method, csize, output):
         if have > csize:
             have = 0
         if have < csize:
+            last_report = time.time()
+            last_bytes = have
             with fetch(data + have, data + csize - 1) as stream, open(output, 'ab' if have else 'wb') as out:
                 while chunk := stream.read(1 << 20):
                     out.write(chunk)
+                    have += len(chunk)
+                    now = time.time()
+                    if now - last_report >= 2.0:
+                        speed = (have - last_bytes) / (now - last_report) / (1024 * 1024)
+                        pct = (have * 100) // csize
+                        print(f'\rDownloading: {have // (1024*1024)} / {csize // (1024*1024)} MB ({pct}%) [{speed:.1f} MB/s]', end='', flush=True)
+                        last_report = now
+                        last_bytes = have
+            print()
         return os.path.getsize(output)
     inflater = zlib.decompressobj(-15)
     written = 0
+    last_report = time.time()
+    last_bytes = 0
     with fetch(data, data + csize - 1) as stream, open(output, 'wb') as out:
         while chunk := stream.read(1 << 20):
             chunk = inflater.decompress(chunk)
             out.write(chunk)
             written += len(chunk)
+            now = time.time()
+            if now - last_report >= 2.0:
+                speed = (written - last_bytes) / (now - last_report) / (1024 * 1024)
+                print(f'\rDecompressing: {written // (1024*1024)} MB [{speed:.1f} MB/s]', end='', flush=True)
+                last_report = now
+                last_bytes = written
         tail = inflater.flush()
         out.write(tail)
+    print()
     return written + len(tail)
 
 

@@ -1438,6 +1438,8 @@ SYSCTL_QUAD(_kern_redwood, OID_AUTO, ufs_native_fallbacks, CTLFLAG_RD | CTLFLAG_
 
 /* ---- bringing it up ---- */
 
+extern void redwood_mtk_ufs_init(void);
+
 void
 redwood_ufs_init(void)
 {
@@ -1446,6 +1448,7 @@ redwood_ufs_init(void)
 	vm_offset_t base;
 
 	if (!PE_parse_boot_argn("ufs_shared_pa", &pa, sizeof(pa)) || pa == 0) {
+		redwood_mtk_ufs_init();
 		return;                 /* the loader was not asked for ufs=2: there is nothing to read through */
 	}
 	base = ml_io_map_unmappable((vm_offset_t)(pa & ~(UFS_PAGE - 1)),

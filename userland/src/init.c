@@ -184,6 +184,13 @@ flash_root(const char *dev)
 	printf("\n-- the iOS root volume on /dev/%s as the root --\n", dev);
 	strcpy(devpath, join("/dev/", dev, ""));
 	ok = mount("apfs", "/flash", MNT_RDONLY, devpath) == 0;
+	if (!ok && strncmp(dev, "ufs_", 4) == 0) {
+		strcpy(devpath, join("/dev/", dev + 4, ""));
+		ok = mount("apfs", "/flash", MNT_RDONLY, devpath) == 0;
+	} else if (!ok) {
+		strcpy(devpath, join("/dev/ufs_", dev, ""));
+		ok = mount("apfs", "/flash", MNT_RDONLY, devpath) == 0;
+	}
 	if (!ok) {
 		printf("  mount %s: %s\n", devpath, strerror(errno));
 	}
