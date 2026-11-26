@@ -146,13 +146,35 @@ gettimeofday(struct timeval *tv, void *tz)
 	return (int)SC(SYS_gettimeofday, tv, tz, 0, 0, 0, 0);
 }
 
-/* Sleep with select(): the kernel has no dedicated sleep system call. */
+/* Sleep using gettimeofday: on early bring-up timer interrupts may not wake select() */
 int
 usleep(unsigned microseconds)
 {
-	struct timeval tv = { .tv_sec = microseconds / 1000000, .tv_usec = (int)(microseconds % 1000000) };
+	struct timeval start = { 0 }, now = { 0 };
+	if (gettimeofday(&start, 0) != 0) {
+		return -1;
+	}
+	long target_us = (long)microseconds;
+	unsigned long loops = 0;
+	/* Fallback limit so a frozen clock cannot hang forever */
+	unsigned long max_loops = (unsigned long)target_us * 10;
+	if (max_loops < 1000000) {
+		max_loops = 1000000;
+	}
 
-	return (int)SC(SYS_select, 0, 0, 0, 0, &tv, 0);
+	while (loops++ < max_loops) {
+		if (gettimeofday(&now, 0) != 0) {
+			break;
+		}
+		long elapsed_us = (now.tv_sec - start.tv_sec) * 1000000L + (now.tv_usec - start.tv_usec);
+		if (elapsed_us >= target_us) {
+			break;
+		}
+#if defined(__aarch64__)
+		__asm__ volatile("yield");
+#endif
+	}
+	return 0;
 }
 
 int

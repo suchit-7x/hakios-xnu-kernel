@@ -32,12 +32,17 @@ extern void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
 #define REG_IS          0x20
 #define REG_HCS         0x30
 #define REG_HCE         0x34
+#define REG_UECPA       0x38
 #define REG_UTRLBA      0x50
 #define REG_UTRLBAU     0x54
 #define REG_UTRLDBR     0x58
 #define REG_UTRLCLR     0x5c
 #define REG_UTRLRSR     0x60
 #define REG_UTRLCNR     0x64
+#define REG_UICCMD      0x90
+#define REG_UICCMDARG1  0x94
+#define REG_UICCMDARG2  0x98
+#define REG_UICCMDARG3  0x9c
 
 #define MTK_UFS_LUN     2
 #define MTK_UFS_BLOCK   4096
@@ -48,7 +53,7 @@ extern void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
 
 #define UPIU_COMMAND    0x01
 #define UPIU_RESPONSE   0x21
-#define UPIU_FLAG_READ  0x20
+#define UPIU_FLAG_READ  0x40
 
 #define UCD_RESP_OFF    512
 #define UCD_PRDT_OFF    1024
@@ -150,6 +155,11 @@ static int mtk_ufs_read_hw(uint64_t lba, uint32_t blocks, void *dst)
 		hc_write(REG_UTRLBA, (uint32_t)utrd_pa);
 		hc_write(REG_UTRLBAU, (uint32_t)(utrd_pa >> 32));
 		hc_write(REG_UTRLRSR, 1);
+	}
+
+	/* Wait for HCS.UTRLRDY before ringing Doorbell */
+	while ((hc_read(REG_HCS) & 2) == 0) {
+		__builtin_arm_yield();
 	}
 
 	/* Ring Doorbell */
@@ -438,6 +448,62 @@ static const struct cdevsw mtk_ufs_cdevsw = {
 	.d_type       = D_DISK,
 };
 
+static bool mtk_ufs_link_startup(void)
+{
+	uint64_t t0, ns;
+	uint32_t val;
+
+	if (hc_read(REG_HCS) & 1) {
+		(void)hc_read(REG_UECPA);
+		printf("ufs_mtk: link UP (hcs=0x%08x, hce=0x%08x)\n", hc_read(REG_HCS), hc_read(REG_HCE));
+		return true;
+	}
+
+	for (int attempt = 0; attempt < 2; attempt++) {
+		for (t0 = mach_absolute_time(); !(hc_read(REG_HCS) & 8);) {
+			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+			if (ns > 1000000000ULL) {
+				printf("ufs_mtk: timeout waiting for UCRDY\n");
+				return false;
+			}
+			__builtin_arm_yield();
+		}
+
+		hc_write(REG_IS, 0x0500);
+		hc_write(REG_UICCMDARG1, 0);
+		hc_write(REG_UICCMDARG2, 0);
+		hc_write(REG_UICCMDARG3, 0);
+		hc_write(REG_UICCMD, 0x16);
+
+		for (t0 = mach_absolute_time(); !(hc_read(REG_IS) & 0x400);) {
+			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+			if (ns > 1500000000ULL) {
+				printf("ufs_mtk: timeout waiting for UCCS\n");
+				return false;
+			}
+			__builtin_arm_yield();
+		}
+
+		hc_write(REG_IS, 0x400);
+
+		val = hc_read(REG_UICCMDARG2);
+		if ((val & 0xff) != 0) {
+			printf("ufs_mtk: DME_LINK_STARTUP error 0x%02x\n", val & 0xff);
+			continue;
+		}
+
+		if (!(hc_read(REG_HCS) & 1)) {
+			printf("ufs_mtk: device not present after link startup\n");
+			continue;
+		}
+	}
+
+	(void)hc_read(REG_UECPA);
+	printf("ufs_mtk: link startup OK (arg2=0x%02x, hcs=0x%08x)\n",
+	    hc_read(REG_UICCMDARG2) & 0xff, hc_read(REG_HCS));
+	return true;
+}
+
 void redwood_mtk_ufs_init(void)
 {
 	uint32_t hce, hcs, ver, cap;
@@ -457,7 +523,19 @@ void redwood_mtk_ufs_init(void)
 	    MTK_UFSHCI_PHYS, ver, cap, hce, hcs);
 
 	if (!(hce & 1)) {
-		printf("ufs_mtk: host controller not enabled\n");
+		uint64_t t0, ns;
+		hc_write(REG_HCE, 1);
+		for (t0 = mach_absolute_time(); !(hc_read(REG_HCE) & 1);) {
+			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+			if (ns > 1000000000ULL) {
+				printf("ufs_mtk: host controller enable timeout\n");
+				return;
+			}
+			__builtin_arm_yield();
+		}
+	}
+
+	if (!mtk_ufs_link_startup()) {
 		return;
 	}
 

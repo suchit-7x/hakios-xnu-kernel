@@ -320,7 +320,10 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 	for f in $EXTRA; do cp "$f" root/bin/; done
 	# /dev and /private/var exist so that this image can also be the root on its own:
 	# devfs is mounted on /dev, and init puts a ramfs on /private/var
-	mkdir -p root/dev root/private/var
+	mkdir -p root/dev root/private/var root/private/tmp
+	ln -sf private/tmp root/tmp
+	mkdir -p root/flash root/Cryptexes/OS root/Cryptexes/App
+	ln -sf . root/redwood
 	mkdir -p root/lib
 	cp obj/libredwood.dylib obj/libredwood-sb.dylib root/lib/
 	# the iOS 16 wallpaper as one picture, for SpringBoard where PosterBoard cannot draw it (src/inject_sb.c,

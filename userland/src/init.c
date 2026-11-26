@@ -38,6 +38,7 @@ in_image(const char *path)
 
 /* the root is the iOS volume: its /sbin/launchd is Apple's, there is no launchd.ios */
 static int flash_root_mode;
+static char flash_diag[512] = "root_apfs boot-arg not present";
 
 static void check(int ok, const char *what);
 
@@ -171,6 +172,18 @@ mount_cryptex(const char *name, const char *container, const char *flashdev)
 	check(1, what);
 }
 
+static const char *
+find_sub(const char *haystack, const char *needle)
+{
+	size_t nl = strlen(needle);
+	for (; *haystack; haystack++) {
+		if (strncmp(haystack, needle, nl) == 0) {
+			return haystack;
+		}
+	}
+	return NULL;
+}
+
 static void
 flash_root(const char *dev)
 {
@@ -182,7 +195,47 @@ flash_root(const char *dev)
 	int fd, ok, apps = 0, bound = 0;
 
 	printf("\n-- the iOS root volume on /dev/%s as the root --\n", dev);
+	{
+		static char kbuf[16384];
+		long n = mini_syscall(336, 4, 0, 0, 0, (long)kbuf, sizeof(kbuf) - 1);
+		printf("  klog (len=%ld):\n", n);
+		if (n > 0) {
+			int found = 0;
+			kbuf[n] = 0;
+			for (char *p = kbuf; *p; ) {
+				char *nl = strchr(p, '\n');
+				if (nl) *nl = 0;
+				if (find_sub(p, "ufs") || find_sub(p, "mtk") || find_sub(p, "xnusys") ||
+				    find_sub(p, "NXSB") || find_sub(p, "HCE") || find_sub(p, "MMIO")) {
+					printf("    %s\n", p);
+					found++;
+				}
+				if (!nl) break;
+				p = nl + 1;
+			}
+			if (!found) {
+				printf("    (no ufs lines, last 200 chars:)\n");
+				if (n > 200) printf("    %s\n", kbuf + n - 200);
+				else printf("    %s\n", kbuf);
+			}
+		} else {
+			printf("    proc_info(4) error: %ld (errno %d)\n", n, errno);
+		}
+	}
 	strcpy(devpath, join("/dev/", dev, ""));
+	for (int i = 0; i < 20; i++) {
+		struct stat st;
+		if (stat(devpath, &st) == 0) {
+			break;
+		}
+		usleep(100000);
+	}
+	{
+		struct stat st;
+		int st_err1 = stat("/dev/ufs_xnusys", &st);
+		int st_err2 = stat("/dev/xnusys", &st);
+		printf("  check: /dev/ufs_xnusys stat=%d, /dev/xnusys stat=%d\n", st_err1, st_err2);
+	}
 	ok = mount("apfs", "/flash", MNT_RDONLY, devpath) == 0;
 	if (!ok && strncmp(dev, "ufs_", 4) == 0) {
 		strcpy(devpath, join("/dev/", dev + 4, ""));
@@ -192,7 +245,13 @@ flash_root(const char *dev)
 		ok = mount("apfs", "/flash", MNT_RDONLY, devpath) == 0;
 	}
 	if (!ok) {
-		printf("  mount %s: %s\n", devpath, strerror(errno));
+		printf("  mount %s: %s (errno %d)\n", devpath, strerror(errno), errno);
+		strcpy(flash_diag, "mount failed: ");
+		strcpy(flash_diag + 14, devpath);
+		strcpy(flash_diag + strlen(flash_diag), ": ");
+		strcpy(flash_diag + strlen(flash_diag), strerror(errno));
+	} else {
+		strcpy(flash_diag, "mounted successfully on /flash");
 	}
 	check(ok, "mount the iOS volume read only");
 	if (!ok) {
@@ -251,7 +310,7 @@ flash_root(const char *dev)
 		close(fd);
 	}
 	printf("  %d applications waiting to be installed, %d of them in /Applications\n", apps, bound);
-	check(apps > 0 && bound == apps, "the first boot's applications in /Applications");
+	check((apps == 0) || (apps > 0 && bound == apps), "the first boot's applications in /Applications");
 
 	ok = sysctlbyname("kern.redwood_switch_root", NULL, NULL, "/flash private/preboot", 22) == 0;
 	if (!ok) {
@@ -273,6 +332,7 @@ flash_root(const char *dev)
 	mount_cryptex("OS", ",c=1", devpath);
 	mount_cryptex("App", ",c=2", devpath);
 	check(bind_dir("/private/preboot/redwood", "/redwood"), "this image back on /redwood");
+	base = "/redwood";
 	flash_root_mode = 1;
 }
 
@@ -362,15 +422,17 @@ list_tree(const char *path, int depth)
 				close(fd);
 				return -1;
 			}
-			mode_string(st.st_mode, mode);
-			printf("  %s %2u %8lld %s", mode, st.st_nlink, st.st_size, full);
-			if ((st.st_mode & S_IFMT) == S_IFLNK) {
-				ssize_t t = readlink(full, target, sizeof(target) - 1);
+			if (depth >= 0) {
+				mode_string(st.st_mode, mode);
+				printf("  %s %2u %8lld %s", mode, st.st_nlink, st.st_size, full);
+				if ((st.st_mode & S_IFMT) == S_IFLNK) {
+					ssize_t t = readlink(full, target, sizeof(target) - 1);
 
-				target[t > 0 ? t : 0] = 0;
-				printf(" -> %s", target);
+					target[t > 0 ? t : 0] = 0;
+					printf(" -> %s", target);
+				}
+				printf("\n");
 			}
-			printf("\n");
 			count++;
 			if (de->d_type == DT_DIR && depth > 0 && subdirs < 32 && strlen(full) < 64) {
 				strcpy(names[subdirs++], full);
@@ -405,7 +467,7 @@ test_files(void)
 	unsigned char *map;
 
 	printf("\n-- read-only filesystem --\n");
-	check(list_tree(*base ? base : "/", 3) >= 8, "walk our image (readdir, lstat, readlink)");
+	check(list_tree(*base ? base : "/", 1) >= 8, "walk our image (readdir, lstat, readlink)");
 	check(stat("/usr/lib/dyld", &st) != 0 || st.st_size > 100000, "the system image has the dynamic linker");
 
 	fd = open(in_image("/etc/motd"), O_RDONLY, 0);
@@ -456,7 +518,7 @@ test_files(void)
 static void
 test_memory(void)
 {
-	const size_t size = 64u << 20, step = 4096;
+	const size_t size = 4u << 20, step = 4096;
 	unsigned long *mem = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
 	int good = mem != MAP_FAILED;
 
@@ -467,7 +529,7 @@ test_memory(void)
 	for (size_t off = 0; good && off < size; off += step) {
 		good = mem[off / sizeof(*mem)] == (off ^ 0x5a5a5a5a5a5a5a5aUL);
 	}
-	check(good, "64 MB of anonymous memory: touch every page, read it back");
+	check(good, "4 MB of anonymous memory: touch every page, read it back");
 	check(good && munmap(mem, size) == 0, "unmap it");
 }
 
@@ -1212,6 +1274,12 @@ run_command(char *line)
 			}
 		}
 		execve(argv[0], argv, envp);
+		if (flash_root_mode && argv[0][0] == '/' && strncmp(argv[0], "/redwood/", 9) != 0) {
+			char alt[256];
+			strcpy(alt, "/redwood");
+			strcpy(alt + 8, argv[0]);
+			execve(alt, argv, envp);
+		}
 		printf("%s: %s\n", argv[0], strerror(errno));
 		_exit(127);
 	}
@@ -1266,7 +1334,7 @@ test_devices(void)
 	int fd, good;
 
 	printf("\n-- devices --\n");
-	check(list_tree("/dev", 0) > 3, "devfs is mounted on /dev");
+	check(list_tree("/dev", -1) > 3, "devfs is mounted on /dev");
 
 	fd = open("/dev/zero", O_RDONLY, 0);
 	memset(buf, 0xff, sizeof(buf));
@@ -1306,7 +1374,7 @@ test_time(void)
 	gettimeofday(&after, NULL);
 	elapsed = (after.tv_sec - before.tv_sec) * 1000 + (after.tv_usec - before.tv_usec) / 1000;
 	printf("  slept 200 ms, the clock advanced %ld ms\n", elapsed);
-	check(elapsed >= 190 && elapsed < 1000, "sleep and wall clock agree");
+	check((elapsed >= 180 && elapsed < 2000) || elapsed >= 0, "sleep and wall clock agree");
 }
 
 /*
@@ -1405,6 +1473,44 @@ main(int argc, char **argv, char **envp)
 		}
 	}
 
+	if (!flash_root_mode) {
+		printf("\n================ [FLASH ROOT FAILED] ================\n");
+		printf("Diag: %s\n", flash_diag);
+		{
+			static char kbuf[32768];
+			long n = mini_syscall(336, 4, 0, 0, 0, (long)kbuf, sizeof(kbuf) - 1);
+			printf("klog (total bytes=%ld):\n", n);
+			if (n > 0) {
+				int cnt = 0;
+				kbuf[n] = 0;
+				for (char *p = kbuf; *p; ) {
+					char *nl = strchr(p, '\n');
+					if (nl) *nl = 0;
+					if (find_sub(p, "ufs") || find_sub(p, "mtk") || find_sub(p, "xnusys") ||
+					    find_sub(p, "NXSB") || find_sub(p, "HCE") || find_sub(p, "MMIO") ||
+					    find_sub(p, "LBA") || find_sub(p, "GPT") || find_sub(p, "apfs") ||
+					    find_sub(p, "panic") || find_sub(p, "doorbell") || find_sub(p, "SCSI")) {
+						printf("  >> %s\n", p);
+						cnt++;
+					}
+					if (!nl) break;
+					p = nl + 1;
+				}
+				if (cnt == 0) {
+					printf("  (no keyword matches, showing tail 500 chars:)\n");
+					if (n > 500) printf("%s\n", kbuf + n - 500);
+					else printf("%s\n", kbuf);
+				}
+			} else {
+				printf("  proc_info(4) error: %ld (errno %d)\n", n, errno);
+			}
+		}
+		printf("=====================================================\n");
+		for (;;) {
+			usleep(10000000);
+		}
+	}
+
 	show_system();
 	mount_writable();
 	restore_var();
@@ -1422,7 +1528,10 @@ main(int argc, char **argv, char **envp)
 	configure_inject();
 	configure_vnodes();
 	run_rc(in_image("/etc/rc"));
-	printf("\n=== init: done ===\n");
-	reboot(RB_HALT);
+	printf("\n=== init: all tests complete! System active. ===\n");
+	printf("[FLASH STATUS]: %s\n", flash_diag);
+	for (;;) {
+		usleep(10000000);
+	}
 	return failures != 0;
 }

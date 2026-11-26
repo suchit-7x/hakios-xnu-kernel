@@ -1,2 +1,3 @@
-# Experiment: hand process 1 over to the real iOS launchd.
+# Experiment: run child then hand process 1 over to the real iOS launchd.
+/bin/child one two
 exec /sbin/launchd.ios
